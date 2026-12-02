@@ -88,7 +88,7 @@ var done={},S={sections:[],guide:''},kS='cl_src',kD='cl_done';
 try{done=JSON.parse(localStorage.getItem(kD)||'{}')}catch(e){}
 function save(){try{localStorage.setItem(kD,JSON.stringify(done))}catch(e){}}
 function esc(s){return String(s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
-
+ 
 function parse(text){
   var L=text.replace(/^\uFEFF/,'').replace(/\r/g,'').split('\n').map(function(l){return l.trim()});
   var gi=L.findIndex(function(l){return l.indexOf('Как по этому')===0});
@@ -105,7 +105,7 @@ function parse(text){
   });
   return{sections:secs.filter(function(s){return s.items.length}),guide:gi<0?'':L.slice(gi).join('\n')};
 }
-
+ 
 function render(){
   var main=$('#list');main.innerHTML='';
   S.sections.forEach(function(s,si){
@@ -123,7 +123,7 @@ function render(){
   }).join(''):'<p class="msg">Блок с рекомендациями не найден в файле.</p>';
   update();
 }
-
+ 
 function update(){
   var q=$('#q').value.trim().toLowerCase(),hd=$('#hd').classList.contains('on'),tot=0,dn=0;
   document.querySelectorAll('.sec').forEach(function(sec){
@@ -146,7 +146,7 @@ function update(){
   $('#gb').style.width=p+'%';$('#gp').textContent=p+'%';
   $('#gt').textContent=tot?('Выполнено '+dn+' из '+tot+' пунктов'):'Чек-лист не загружен — откройте вкладку «Данные».';
 }
-
+ 
 function load(text,persist){
   var r=parse(text);
   if(!r.sections.length)return false;
@@ -154,13 +154,13 @@ function load(text,persist){
   if(persist){try{localStorage.setItem(kS,text)}catch(e){}}
   render();return true;
 }
-
+ 
 function show(v){
   ['list','guide','data'].forEach(function(id){$('#'+id).classList.toggle('hide',id!==v)});
   $('#tools').classList.toggle('hide',v!=='list');
   document.querySelectorAll('.tabs button').forEach(function(b){b.classList.toggle('on',b.dataset.v===v)});
 }
-
+ 
 document.querySelector('.tabs').addEventListener('click',function(e){var b=e.target.closest('button');if(b)show(b.dataset.v)});
 $('#list').addEventListener('change',function(e){
   var li=e.target.closest('li');if(!li)return;
@@ -182,7 +182,7 @@ $('#ap').addEventListener('click',function(){
   $('#dm').textContent=ok?'Готово: чек-лист загружен.':'Не удалось найти пункты вида «[ ] …».';
   if(ok)show('list');
 });
-
+ 
 function fromLocal(){
   var t='';try{t=localStorage.getItem(kS)||''}catch(e){}
   if(t&&load(t,false))return;
@@ -196,3 +196,4 @@ if(window.fetch){
 </script>
 </body>
 </html>
+ 
