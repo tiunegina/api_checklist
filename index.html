@@ -90,14 +90,18 @@ function save(){try{localStorage.setItem(kD,JSON.stringify(done))}catch(e){}}
 function esc(s){return String(s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
 
 function parse(text){
-  var L=text.replace(/\r/g,'').split('\n').map(function(l){return l.trim()});
+  var L=text.replace(/^\uFEFF/,'').replace(/\r/g,'').split('\n').map(function(l){return l.trim()});
   var gi=L.findIndex(function(l){return l.indexOf('Как по этому')===0});
-  var body=gi<0?L:L.slice(0,gi),cur=null,want=false,secs=[];
+  var body=gi<0?L:L.slice(0,gi),cur=null,want=false,cnt=0,secs=[];
   body.forEach(function(l){
-    var m=l.match(/^\[[ xX]?\]\s*(.+)$/);
-    if(m){if(cur)cur.items.push(m[1]);want=false;return}
+    if(!l)return;
+    var m=l.match(/^[\[\u2610\u2611\u2612]\s*[xX]?\s*[\]]?\s*(.+)$/);
+    if(m&&cur){cur.items.push(m[1]);want=false;return}
+    if(cur&&cnt>0){cur.items.push(l);cnt--;return}
     if(/^\d+\.\s+\S/.test(l)){cur={title:l.replace(/^\d+\.\s+/,''),desc:'',items:[]};secs.push(cur);want=true;return}
-    if(cur&&want&&l&&!/^\d+\/\d+$/.test(l)&&!/^\d+%$/.test(l)){cur.desc=l;want=false}
+    var c=l.match(/^\d+\/(\d+)$/);
+    if(cur&&c){cnt=+c[1];want=false;return}
+    if(cur&&want&&!/^\d+%$/.test(l)){cur.desc=l;want=false}
   });
   return{sections:secs.filter(function(s){return s.items.length}),guide:gi<0?'':L.slice(gi).join('\n')};
 }
