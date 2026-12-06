@@ -15,6 +15,7 @@
 Подключить Microsoft.AspNetCore.Authentication.JwtBearer — JWT-аутентификация.
 Подключить Microsoft.AspNetCore.Authorization — авторизация и политики доступа.
 Подключить Microsoft.IdentityModel.Tokens — настройка подписи токена.
+Подключить Microsoft.AspNetCore.Http.Features - работа с HTTP-функциями.
 Подключить Npgsql — подключение к PostgreSQL.
 Подключить QuestPDF — создание PDF.
 Настроить лицензию QuestPDF.
