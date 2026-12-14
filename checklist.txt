@@ -2,20 +2,22 @@
 Проект: система технического обслуживания оборудования
 Общий прогресс
 0%
-0 из 326 пунктов выполнено
+0 из 495 пунктов выполнено
 Сбросить весь чек-лист
 
 1. Подключение библиотек и настройка приложения
 Начало Program.cs: usings, лицензия QuestPDF, builder, подключение к БД и ключ JWT.
-0/19
-using System.Collections.Concurrent — потокобезопасный словарь для временных PDF-файлов.
+0/21
+using System.Collections.Concurrent — потокобезопасный словарь для временных PDF и список подписчиков SSE.
 using System.IdentityModel.Tokens.Jwt — JwtSecurityToken и JwtSecurityTokenHandler для создания токена.
 using System.Security.Claims — Claim и ClaimsPrincipal (данные пользователя и роли).
 using System.Text — Encoding.UTF8 для превращения ключа в байты.
-using System.Text.Json — JsonSerializer, JsonNamingPolicy и JsonDocument.
+using System.Text.Json — JsonSerializer и JsonNamingPolicy.
+using System.Threading.Channels — Channel<string> для рассылки событий клиентам (SSE).
+using System.Threading.RateLimiting — PartitionedRateLimiter, RateLimitPartition, FixedWindowRateLimiterOptions.
 using Dapper — методы ExecuteAsync, QueryAsync, QuerySingleAsync и другие для SQL-запросов.
 using Microsoft.AspNetCore.Authentication.JwtBearer — JwtBearerDefaults и JwtBearerEvents.
-using Microsoft.AspNetCore.Authorization — AuthorizationPolicyBuilder для политики по умолчанию.
+using Microsoft.AspNetCore.Authorization — AuthorizationPolicyBuilder для политик.
 using Microsoft.AspNetCore.Http.Features — подключён в коде; для работы остальных строк не обязателен.
 using Microsoft.IdentityModel.Tokens — SymmetricSecurityKey, TokenValidationParameters, SecurityAlgorithms.
 using Npgsql — NpgsqlDataSource, NpgsqlConnection, PostgresException.
@@ -29,8 +31,8 @@ b.Services.AddSingleton(NpgsqlDataSource.Create(...GetConnectionString("Db")!)) 
 Создать SymmetricSecurityKey из b.Configuration["Jwt:Key"] через Encoding.UTF8.GetBytes — переменная key.
 
 2. Настройка JWT и авторизации
-Как сервер узнаёт пользователя по токену и что делает при ошибках доступа.
-0/13
+Как сервер узнаёт пользователя по токену, что делает при ошибках доступа и как токен попадает в SSE-запрос.
+0/17
 b.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o => ...).
 o.MapInboundClaims = false — имена claims остаются как в токене (sub, role), без переименования.
 o.TokenValidationParameters = new TokenValidationParameters { ... }.
@@ -42,12 +44,31 @@ NameClaimType = "sub".
 o.Events = new JwtBearerEvents { ... }.
 OnChallenge: c.HandleResponse() и Write(c.HttpContext, 401, "UNAUTHORIZED", ...).
 OnForbidden: Write(c.HttpContext, 403, "FORBIDDEN", ...).
+OnMessageReceived: прочитать c.Request.Query["access_token"] — EventSource в браузере не умеет слать заголовок Authorization.
+Если токен не пустой и путь c.Request.Path.StartsWithSegments("/events") — записать его в c.Token.
+OnMessageReceived возвращает Task.CompletedTask.
+Понять, почему токен из query берётся только для /events: в адресной строке он попадает в логи, поэтому остальные маршруты так открывать нельзя.
 b.Services.AddAuthorization(o => o.FallbackPolicy = ...).
 FallbackPolicy = new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build() — все маршруты по умолчанию закрыты.
 
-3. Приложение и middleware
-Единая обработка ошибок: любое исключение превращается в JSON {success, data, message, error_code}.
-0/16
+3. CORS и ограничение частоты запросов
+Разрешаем запросы с фронтенда и защищаемся от слишком частых обращений.
+0/11
+b.Services.AddCors(o => o.AddDefaultPolicy(p => ...)).
+p.WithOrigins("http://localhost:5173") — адрес фронтенда (Vite); при другом адресе браузер заблокирует запросы.
+AllowAnyHeader().AllowAnyMethod().
+b.Services.AddRateLimiter(o => ...).
+o.RejectionStatusCode = 429.
+o.OnRejected: Write(ctx.HttpContext, 429, "TOO_MANY_REQUESTS", ...).
+o.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(h => ...) — лимит действует на все маршруты.
+Ключ раздела — IP клиента: h.Connection.RemoteIpAddress?.ToString() ?? "local".
+RateLimitPartition.GetFixedWindowLimiter с FixedWindowRateLimiterOptions.
+PermitLimit = 300 и Window = TimeSpan.FromMinutes(1).
+Понять: у каждого IP свой счётчик, 301-й запрос за минуту получает 429.
+
+4. Приложение и middleware
+Единая обработка ошибок: любое исключение превращается в JSON {success, data, message, error_code}. Затем порядок подключения middleware и рассылка событий SSE.
+0/23
 var app = b.Build().
 app.Use(async (ctx, next) => ...) с блоком try { await next(); }.
 catch (ApiEx e) → Write(ctx, e.Status, e.Code, e.Message).
@@ -62,10 +83,17 @@ P0001 → 400 BUSINESS_RULE, текст из e.MessageText (исключения
 Ветка по умолчанию _ → 500 DB_ERROR.
 Вызвать Write(ctx, s, c, m) после switch.
 catch (Exception) → 500 INTERNAL_ERROR — последним, после всех частных.
-app.UseAuthentication() — после middleware.
+Понять: этот middleware стоит первым, поэтому ловит исключения из всех следующих middleware и из самих маршрутов.
+app.UseCors().
+app.UseRateLimiter().
+app.UseAuthentication().
 app.UseAuthorization() — сразу после аутентификации.
+var subs = new ConcurrentDictionary<Guid, Channel<string>>() — подписчики SSE.
+Второй app.Use(async (ctx, next) => ...): сначала await next(), рассылка уже после выполнения маршрута.
+Условие рассылки: Method != "GET" && StatusCode < 300 && Path != "/auth/login".
+foreach (var ch in subs.Values) ch.Writer.TryWrite(ctx.Request.Path.Value ?? "") — каждому клиенту уходит путь изменённого ресурса.
 
-4. Справочные константы
+5. Справочные константы
 Допустимые значения для проверки через In() и SQL-фрагмент периода.
 0/6
 string[] EqStatuses: "в работе", "в ремонте", "в простое", "выведено из эксплуатации".
@@ -75,7 +103,7 @@ string[] Periods: "day", "week", "month".
 const string PER — CASE @period WHEN 'day' THEN interval '1 day' WHEN 'week' THEN interval '7 days' ELSE interval '1 month' END.
 Понять, зачем PER использует параметр @period: значение проверено через In() и не подставляется в SQL строкой.
 
-5. Вспомогательные методы (Helpers)
+6. Вспомогательные методы (Helpers)
 Объявлены как static-локальные функции в Program.cs, поэтому доступны выше по коду (Write используется в JWT-событиях раньше, чем объявлен).
 0/12
 Write(HttpContext h, int status, string code, string msg) — JSON-ответ об ошибке.
@@ -91,14 +119,45 @@ Log(c, tx, entity, id, st) — INSERT INTO status_history(entity, entity_id, sta
 Order(c, tx, u, id) — заявка JOIN equipment, 404 если нет, затем Access(); возвращает dynamic.
 Понять, зачем во все методы передаётся tx (запрос выполняется внутри той же транзакции).
 
-6. Авторизация и пользователи
-Вход по email и паролю, выдача JWT и создание учётных записей администратором.
-0/23
+7. Новые хелперы, общие фильтры аналитики и данные отчётов
+Короткие обёртки для справочников, общий фильтр для аналитики и выборки для четырёх типов отчётов.
+0/26
+Action<AuthorizationPolicyBuilder> adm = p => p.RequireRole("admin") — готовая политика для .RequireAuthorization(adm).
+ListRows(ds, sql, p = null) — открыть соединение и вернуть R(await c.QueryAsync(sql, p)).
+InsertId(ds, sql, p) — ExecuteScalarAsync<int> и ответ R(new { id }, "Created", 201).
+UpdateRow(ds, sql, p) — если ExecuteAsync вернул 0 строк, бросить 404 NOT_FOUND, иначе R(null, "Updated").
+Cell(object? v) — для PDF: null → "", DateTime → "dd.MM.yyyy", остальное через Convert.ToString.
+Flt(u, workshop_ids, date_from, date_to, kind, equipment_id) — возвращает кортеж (object p, string f): параметры и SQL-фильтр.
+В Flt для не-админа цех всегда свой: (MyShop(u) ?? -1).ToString().
+В Flt для админа: workshop_ids делится по запятой (RemoveEmptyEntries | TrimEntries).
+Если хоть один элемент не число — 400 VALIDATION_ERROR; иначе shops = string.Join(",", ids).
+Если kind != null — In(kind, "kind", Kinds).
+Период по умолчанию: от сегодня минус 30 дней до сегодня (df и dt).
+Если dt < df — 400 VALIDATION_ERROR.
+Вернуть параметры new { shops, kind, eq = equipment_id, df, dt }.
+Строка фильтра f: shops через e.workshop_id=ANY(string_to_array(@shops,',')::int[]), kind, eq и w.created_at::date BETWEEN @df AND @dt.
+Каждое необязательное условие записано как (@x::тип IS NULL OR ...) — пустой параметр отключает фильтр.
+const string WJ = "FROM work_orders w JOIN equipment e ON e.id=w.equipment_id WHERE true" — основа, к которой дописывается f.
+Понять, зачем в WJ стоит WHERE true: чтобы любое условие можно было дописывать через AND.
+async Task<List<IDictionary<string, object>>> ReportRows(c, u, type, ws, s, e).
+Параметры отчёта: shop = Scope(u, ws), df = s, dt = e.
+switch по type: "orders" — заявки (номер, инв. №, тип, статус, приоритет, даты создания и завершения).
+"downtime" — оборудование и calculate_downtime(e.id, @df, @dt), ORDER BY 3 DESC.
+"materials" — sum(wm.qty) по материалам через work_order_materials, GROUP BY m.name, m.unit.
+"maintenance" — график ТО (to_schedule JOIN to_types) с planned_date BETWEEN @df AND @dt.
+Ветка по умолчанию — 400 VALIDATION_ERROR со списком допустимых типов.
+Алиасы столбцов на русском ("Номер", "Инв. №" и т.д.) станут заголовками таблицы в PDF.
+Привести результат: (await c.QueryAsync(sql, p)).Select(r => (IDictionary<string, object>)r).ToList().
+
+8. Авторизация и пользователи
+Вход по email и паролю, проверка блокировки, выдача JWT и создание учётных записей администратором.
+0/24
 app.MapPost("/auth/login", async (LoginDto d, NpgsqlDataSource ds) => ...).
 Проверить email и password через ReqS().
 await using var c = await ds.OpenConnectionAsync().
-SELECT id, role, workshop_id FROM users WHERE email=@email AND password_hash=crypt(@pw, password_hash).
+SELECT id, role, workshop_id, is_blocked FROM users WHERE email=@email AND password_hash=crypt(@pw, password_hash).
 Не нашли пользователя → throw ApiEx(401, "INVALID_CREDENTIALS", ...) через ?? throw.
+Если is_blocked — 403 ACCOUNT_BLOCKED (проверка после пароля).
 Создать List<Claim>: sub (id) и role.
 Если workshop_id не null — добавить claim workshop_id.
 Создать JwtSecurityToken(claims, expires: DateTime.UtcNow.AddHours(8), signingCredentials).
@@ -118,7 +177,7 @@ RETURNING id и ExecuteScalarAsync<int>.
 Добавить .RequireAuthorization(p => p.RequireRole("admin")) — создавать пользователей может только админ.
 Понять, что crypt() и gen_salt() требуют расширение pgcrypto в PostgreSQL.
 
-7. Оборудование
+9. Оборудование
 Полный CRUD: список с фильтрами и пагинацией, одна запись, создание, изменение, удаление.
 0/38
 app.MapGet("/equipment", ...) с параметрами workshop_id, status, search, page = 1, page_size = 20.
@@ -160,7 +219,7 @@ app.MapDelete("/equipment/{id:int}", ...) — удаление.
 В catch бросить ApiEx(409, "HAS_RELATED_DATA", ...) — оборудование со связанными данными удалить нельзя.
 Вернуть R(null, "Equipment deleted").
 
-8. Справочник видов ТО
+10. Справочник видов ТО
 Таблица to_types: список доступен всем, изменения только админу.
 0/18
 app.MapGet("/to-types", ...) — получить все виды ТО.
@@ -182,7 +241,7 @@ UPDATE to_types SET name, period_days, is_active WHERE id=@id; результа�
 Вернуть R(new { id }, "Maintenance type updated").
 Добавить .RequireAuthorization(p => p.RequireRole("admin")).
 
-9. График технического обслуживания
+11. График технического обслуживания
 Общий SELECT графика, ближайшие и просроченные работы, создание заявки из записи графика.
 0/23
 const string SCH — общий SELECT: s.*, inventory_number, equipment_name, to_type_name.
@@ -209,7 +268,7 @@ Log(c, tx, "work_order", id, "создана").
 await tx.CommitAsync().
 Вернуть R(new { work_order_id, number }, "...", 201).
 
-10. Заявки на ТО
+12. Заявки на ТО
 Самый большой блок: создание, список, карточка, назначение бригады, старт, завершение и закрытие.
 0/69
 app.MapPost("/work-orders", async (WorkOrderDto d, ...) => ...).
@@ -282,19 +341,27 @@ UPDATE equipment SET total_downtime_hours = calculate_downtime(id, DATE '2000-01
 Log "закрыта" и tx.CommitAsync().
 Вернуть R(new { id, status = "закрыта", total_downtime_hours }, "Work order closed").
 
-11. Аналитика
-Маршруты только для чтения: сводка, распределения, динамика, рейтинги.
-0/33
-app.MapGet("/analytics/dashboard-summary", ...) с параметром workshop_id.
-Открыть соединение и выполнить один QuerySingleAsync с шестью подзапросами.
-total_equipment — количество оборудования.
-in_repair — оборудование со статусом 'в ремонте'.
-active_orders — заявки, статус которых NOT IN ('выполнена','закрыта','отменена').
-overdue_orders — активные заявки с planned_end < now().
-overdue_maintenance — записи графика 'запланировано' с planned_date < CURRENT_DATE.
-total_downtime_hours — COALESCE(sum(total_downtime_hours), 0).
-Во всех подзапросах фильтр (@shop::int IS NULL OR e.workshop_id=@shop); параметр shop = Scope(u, workshop_id).
-Вернуть R(r).
+13. Аналитика: сводка и простые графики
+Маршруты только для чтения: сводка с сравнением с прошлым периодом, распределения, динамика, рейтинг бригад.
+0/41
+app.MapGet("/analytics/dashboard-summary", ...) с параметрами workshop_id и days = 30.
+days = Math.Clamp(days, 1, 365).
+const string E — фильтр цеха (@shop::int IS NULL OR e.workshop_id=@shop).
+C1 = now()-make_interval(days=>@d) — начало текущего периода; C2 = now()-make_interval(days=>@d*2) — начало предыдущего.
+WE — FROM work_orders w JOIN equipment e WHERE + E; DONE — w.status IN ('выполнена','закрыта'); DUR — длительность работы в часах.
+Открыть соединение и выполнить один QuerySingleAsync с интерполированной строкой $@"SELECT ..." (подставляются только константы, не данные пользователя).
+equipment — количество оборудования; equipment_prev — с put_in_work_date <= CURRENT_DATE-@d.
+active_orders — статус NOT IN ('выполнена','закрыта','отменена').
+active_orders_prev — созданы до C1, не отменены, и actual_end пуст или позже C1.
+completed_orders — DONE и actual_end >= C1; completed_orders_prev — actual_end между C2 и C1.
+downtime_hours — COALESCE(sum(calculate_downtime(e.id, C1::date, CURRENT_DATE)), 0).
+downtime_hours_prev — то же за период от C2 до C1.
+avg_hours — COALESCE(round(avg(DUR)::numeric, 2), 0) по выполненным заявкам; avg_hours_prev — за прошлый период.
+maintenance_pct — доля записей графика со статусом 'выполнено': 100.0*count(*) FILTER (...)/NULLIF(count(*),0), round до 1 знака.
+maintenance_pct_prev — тот же расчёт для planned_date между CURRENT_DATE-@d*2 и CURRENT_DATE-@d-1.
+Параметры: shop = Scope(u, workshop_id), d = days; вернуть R(r).
+Понять, зачем нужен суффикс _prev: фронтенд сравнивает текущий период с предыдущим (рост или падение показателя).
+Понять, зачем NULLIF(count(*),0): защита от деления на ноль.
 app.MapGet("/analytics/equipment-by-status", ...).
 SELECT status AS label, count(*) AS value ... GROUP BY status ORDER BY 2 DESC.
 app.MapGet("/analytics/orders-distribution", ...) с period = "month".
@@ -319,21 +386,26 @@ count(w.id) AS completed_orders и round(avg(...)) AS avg_hours.
 Фильтр по цеху: cr.workshop_id; GROUP BY cr.id, cr.name.
 ORDER BY completed_orders DESC, avg_hours ASC NULLS LAST.
 
-12. Экспорт PDF
-Формирование документа и временная ссылка для скачивания (живёт 15 секунд).
-0/22
+14. Экспорт отчётов в PDF
+Данные отчёта для таблицы на сайте, формирование PDF и временная ссылка для скачивания (живёт 15 секунд).
+0/27
 var files = new ConcurrentDictionary<string, (byte[] Pdf, DateTime Expires)>().
+app.MapGet("/reports/data", ...) с параметрами type, workshop_id, date_from, date_to.
+Открыть соединение и вызвать ReportRows(c, u, ReqS(type, "type"), workshop_id, ...).
+Даты по умолчанию: последние 30 дней (date_from ?? сегодня-30, date_to ?? сегодня).
+Вернуть R(rows).
 app.MapPost("/reports/export", async (ExportDto d, ...) => ...).
-Req() для workshop_id, start_date и end_date.
+ReqS() для type; Req() для start_date и end_date (workshop_id необязателен).
 Если e < s — 400 VALIDATION_ERROR.
-Access(u, shop).
-Открыть соединение с БД.
-ExecuteScalarAsync<string>("SELECT generate_workshop_report(@shop,@s,@e)::text").
-JsonDocument.Parse(json!).RootElement.EnumerateObject().
-Преобразовать свойства в список строк вида "имя: значение".
+Открыть соединение и получить rows через ReportRows(c, u, type, d.WorkshopId, s, e) — доступ к цеху проверяется внутри через Scope.
 Document.Create(doc => doc.Page(pg => ...)).
-Настроить страницу: pg.Margin(30) и pg.Header().Text("Workshop report").Bold().FontSize(18).
-pg.Content().PaddingTop(10).Column(...) и foreach по строкам с PaddingBottom(6).Text(l).
+Настроить страницу: pg.Margin(30) и pg.Header().Text($"Report: {type} (...)").Bold().FontSize(16).
+pg.Content().PaddingTop(10).Element(x => ...).
+Если rows.Count == 0 — x.Text("No data") и return.
+cols = rows[0].Keys.ToList() — столбцы берутся из ключей первой строки.
+x.Table(t => ...): t.ColumnsDefinition с RelativeColumn() на каждый столбец.
+t.Header: заголовки через h.Cell().Text(k).Bold().FontSize(9).
+foreach по строкам и столбцам: t.Cell().PaddingVertical(2).Text(Cell(r[k])).FontSize(9).
 Сгенерировать byte[] через GeneratePdf().
 Удалить просроченные записи из словаря (TryRemove).
 token = Guid.NewGuid().ToString("N").
@@ -345,9 +417,128 @@ app.MapGet("/reports/download/{token}", (string token) => ...).
 Results.File(f.Pdf, "application/pdf", "workshop-report.pdf").
 Добавить .AllowAnonymous() — скачивание по временной ссылке без токена.
 
-13. Завершение приложения и DTO
+15. События в реальном времени (SSE)
+Сервер держит соединение открытым и сообщает фронтенду, что данные изменились.
+0/15
+app.MapGet("/events", async (HttpContext ctx, CancellationToken ct) => ...).
+Заголовки: ContentType = "text/event-stream" и CacheControl = "no-cache".
+Создать id = Guid.NewGuid() и ch = Channel.CreateUnbounded<string>(); записать subs[id] = ch.
+Обернуть всё в try ... catch (OperationCanceledException) ... finally.
+Отправить приветствие "event: hello\ndata: {}\n\n" и сразу Response.Body.FlushAsync(ct).
+Цикл while (!ct.IsCancellationRequested).
+Создать связанный токен: CancellationTokenSource.CreateLinkedTokenSource(ct) и to.CancelAfter(15000) — таймер для ping.
+await ch.Reader.WaitToReadAsync(to.Token) — ждать новое событие не дольше 15 секунд.
+while (ch.Reader.TryRead(out var path)) — отправить "event: changed\ndata: {...}\n\n" с path, сериализованным в JSON.
+catch (OperationCanceledException) when (!ct.IsCancellationRequested) — таймер сработал: отправить ": ping\n\n" (keep-alive).
+После каждой итерации вызывать Response.Body.FlushAsync(ct).
+Внешний catch (OperationCanceledException) { } — клиент отключился, это не ошибка.
+В finally удалить подписчика: subs.TryRemove(id, out _) — иначе каналы будут копиться в памяти.
+Понять связь: middleware из раздела про приложение пишет путь в каналы, а /events читает и отправляет клиентам.
+Понять: /events защищён обычной авторизацией, токен приходит через ?access_token= (см. раздел про JWT).
+
+16. Справочники: цеха, материалы, бригады
+Короткие маршруты на хелперах ListRows, InsertId, UpdateRow. Чтение доступно всем, изменение только админу.
+0/18
+app.MapGet("/workshops", ...) — ListRows(ds, "SELECT * FROM workshops ORDER BY id").
+app.MapPost("/workshops", ...) — InsertId с name = ReqS(d.Name, "name"), затем .RequireAuthorization(adm).
+app.MapPut("/workshops/{id:int}", ...) — UpdateRow(ds, "UPDATE workshops SET name=@n WHERE id=@id", ...) и .RequireAuthorization(adm).
+app.MapGet("/materials", ...) — ListRows с ORDER BY name.
+app.MapPost("/materials", ...): stock = d.Stock ?? 0; если stock < 0 — 400 VALIDATION_ERROR.
+InsertId("INSERT INTO materials(name,unit,stock) ...") с ReqS для name и unit; .RequireAuthorization(adm).
+app.MapPut("/materials/{id:int}", ...): stock = Req(d.Stock, "stock"); отрицательный — 400.
+UpdateRow("UPDATE materials SET name=@n,unit=@u,stock=@s WHERE id=@id") и .RequireAuthorization(adm).
+app.MapGet("/materials/{id:int}", ...) — найти материал или 404 NOT_FOUND.
+История расхода: work_order_materials JOIN work_orders (day, number, qty) ORDER BY w.created_at DESC LIMIT 50.
+Вернуть R(new { material, consumption }).
+app.MapGet("/crews", ...) — ListRows с JOIN workshops (поле workshop) и фильтром по цеху через Scope(u, null).
+app.MapPost("/crews", ...) — InsertId с ReqS для name и Req для workshop_id; .RequireAuthorization(adm).
+app.MapPut("/crews/{id:int}", ...) — UpdateRow name и workshop_id; .RequireAuthorization(adm).
+app.MapGet("/crews/{id:int}", ...) — бригада с названием цеха или 404 NOT_FOUND.
+Заявки бригады: id, number, status, priority, actual_start, actual_end ORDER BY created_at DESC LIMIT 50.
+Вернуть R(new { crew, orders }).
+Понять, зачем лямбда без async возвращает Task<IResult> напрямую: хелперы уже асинхронные, повторный await не нужен.
+
+17. Управление пользователями
+Список, изменение и блокировка учётных записей — только для админа.
+0/9
+app.MapGet("/users", ...) — ListRows: id, email, phone, full_name, role, workshop_id, workshop, is_blocked.
+Понять, почему в SELECT перечислены столбцы явно: так password_hash не попадёт в ответ.
+LEFT JOIN workshops — у админа цеха может не быть; .RequireAuthorization(adm).
+app.MapPut("/users/{id:int}", ...) — In(d.Role, "role", ["admin", "master"]).
+UpdateRow: full_name, phone, role, workshop_id (пароль и email здесь не меняются); .RequireAuthorization(adm).
+app.MapPost("/users/{id:int}/block", ...) — принимает BlockDto.
+Если u.FindFirstValue("sub") == id.ToString() — 400: нельзя заблокировать самого себя.
+UpdateRow("UPDATE users SET is_blocked=@b WHERE id=@id") с b = Req(d.Blocked, "blocked"); .RequireAuthorization(adm).
+Понять: блокировка проверяется только при входе, уже выданный токен действует до конца своих 8 часов.
+
+18. Поиск и уведомления
+Быстрый поиск по заявкам, оборудованию и людям и список просроченных работ.
+0/16
+app.MapGet("/search", ...) с параметром q.
+q = ReqS(q, "q"); если q.Length < 2 — 400 VALIDATION_ERROR.
+Объект p: shop = Scope(u, null), q = $"%{q}%".
+orders: номер ILIKE @q, ORDER BY w.id DESC LIMIT 5.
+equipment: inventory_number или name ILIKE @q, LIMIT 5.
+users: full_name ILIKE @q и фильтр по цеху (@shop IS NULL OR workshop_id=@shop), LIMIT 5.
+Вернуть R(new { orders, equipment, users }).
+app.MapGet("/notifications", ...) с параметром limit = 20.
+CTE n: два SELECT, объединённые через UNION ALL.
+Первый SELECT — просроченные заявки: статус NOT IN ('выполнена','закрыта','отменена') и planned_end < now(); текст 'Заявка ' || w.number || ' просрочена'.
+Второй SELECT — просроченное ТО: to_schedule со статусом 'запланировано' и planned_date < CURRENT_DATE; текст собирается из e.name и t.name.
+Оба SELECT возвращают одинаковые столбцы (type, id, text, "at") и фильтруются по цеху.
+Основной запрос: SELECT *, count(*) OVER() AS total FROM n ORDER BY "at" DESC LIMIT @limit.
+Понять, зачем count(*) OVER(): общее число уведомлений считается до применения LIMIT.
+limit = Math.Clamp(limit, 1, 100); результат сохранить через ToList().
+Вернуть R(new { count = items.Count > 0 ? (long)items[0].total : 0L, items }).
+
+19. Отмена заявки
+Отмена возвращает запись графика ТО в исходное состояние.
+0/7
+app.MapPost("/work-orders/{id:int}/cancel", ...).
+Открыть соединение и транзакцию, получить заявку через Order().
+Если статус "выполнена", "закрыта" или "отменена" — 409 INVALID_STATE.
+UPDATE work_orders SET status='отменена'.
+UPDATE to_schedule SET status='запланировано', work_order_id=NULL WHERE work_order_id=@id — запись снова доступна для создания заявки.
+Log "отменена" и tx.CommitAsync().
+Вернуть R(new { id, status = "отменена" }, "Work order cancelled").
+
+20. Аналитика с общими фильтрами
+Эти маршруты используют Flt(): период, несколько цехов, тип заявки и оборудование. Мастер всегда ограничен своим цехом.
+0/30
+app.MapGet("/analytics/orders-dynamics", ...) с параметрами workshop_id и days = 30; days ограничить через Math.Clamp(days, 1, 365).
+generate_series(CURRENT_DATE-@days+1, CURRENT_DATE, interval '1 day') — список всех дней периода.
+LEFT JOIN (work_orders w JOIN equipment e ON ... AND фильтр цеха) ON w.created_at::date = d::date; count(w.id) AS value.
+Понять, зачем generate_series и LEFT JOIN: дни без заявок попадают в результат со значением 0.
+app.MapGet("/analytics/orders-summary", ...) с параметрами workshop_ids, date_from, date_to, kind, equipment_id.
+var (p, f) = Flt(u, workshop_ids, date_from, date_to, kind, equipment_id).
+by_status: SELECT w.status AS label, count(*) AS value + WJ + f + GROUP BY 1 ORDER BY 2 DESC.
+by_kind и by_priority — аналогично для w.kind и w.priority.
+Вернуть объект { by_status, by_kind, by_priority }.
+app.MapGet("/analytics/downtime", ...) с теми же фильтрами; получить (p, f) через Flt.
+dynamics: часы простоя по дням (как в downtime-dynamics) + WJ + " AND w.actual_start IS NOT NULL" + f.
+top: calculate_downtime(e.id, @df, @dt) AS hours для оборудования, ORDER BY hours DESC LIMIT 10.
+Понять, почему в top фильтры по цехам и оборудованию написаны вручную: запрос идёт по equipment без work_orders, строка f ему не подходит.
+Вернуть объект { dynamics, top }.
+app.MapGet("/analytics/materials", ...) с теми же фильтрами; получить (p, f) через Flt.
+const string J — work_order_materials JOIN materials JOIN work_orders JOIN equipment WHERE true.
+top: m.id, m.name, m.unit, sum(wm.qty) AS qty + J + f + GROUP BY ... ORDER BY qty DESC LIMIT 10.
+dynamics: w.created_at::date AS day, m.name AS material, sum(wm.qty) + J + f + GROUP BY 1,2.
+app.MapGet("/analytics/maintenance-plan-fact", ...) с параметрами workshop_ids, date_from, date_to.
+var (p, _) = Flt(..., null, null) — строка фильтра не нужна, берём только параметры.
+planned — count(*); done — count(*) FILTER (WHERE s.status='выполнено').
+overdue — count(*) FILTER (WHERE s.status<>'выполнено' AND s.planned_date<CURRENT_DATE).
+FROM workshops ws JOIN equipment e JOIN to_schedule s; WHERE planned_date BETWEEN @df AND @dt и фильтр по цехам.
+GROUP BY ws.id, ws.name ORDER BY ws.name.
+app.MapGet("/analytics/crews", ...) с параметрами workshop_ids, date_from, date_to, kind.
+Через Flt получить параметры; в LEFT JOIN work_orders добавить статус, период created_at и kind.
+completed_orders — count(w.id); avg_hours — COALESCE(round(avg(...)::numeric, 2), 0).
+Фильтр по цехам в WHERE: cr.workshop_id = ANY(string_to_array(@shops, ',')::int[]).
+GROUP BY cr.id, cr.name, ws.name ORDER BY completed_orders DESC, avg_hours.
+Понять, зачем нужен Flt: мастер не сможет подставить в workshop_ids чужие цеха.
+
+21. Завершение приложения и DTO
 Типы объявляются после app.Run(): в файле с top-level кодом они должны идти в конце.
-0/14
+0/16
 app.Run() после регистрации всех маршрутов.
 class ApiEx(int status, string code, string msg) : Exception(msg) с полями Status и Code.
 record LoginDto(string? Email, string? Password).
@@ -358,44 +549,54 @@ record WorkOrderDto(EquipmentId, ToTypeId, Kind, Priority, FailureReason, Descri
 record AssignDto(int? CrewId, DateTimeOffset? PlannedStart, DateTimeOffset? PlannedEnd).
 record MaterialDto(int MaterialId, decimal Qty).
 record CompleteDto(string? Report, List<MaterialDto>? Materials).
-record ExportDto(int? WorkshopId, DateOnly? StartDate, DateOnly? EndDate).
+record ExportDto(string? Type, int? WorkshopId, DateOnly? StartDate, DateOnly? EndDate) — теперь с полем Type.
+record RefDto(string? Name, int? WorkshopId, string? Unit, decimal? Stock) — один DTO для цехов, материалов и бригад.
+record BlockDto(bool? Blocked).
 Понять, зачем нужны nullable-типы (string?, int?, DateOnly?, DateTimeOffset?): отсутствующее поле даёт null, а не 0.
 Понять, как SnakeCaseLower связывает inventory_number из JSON со свойством InventoryNumber.
 Проверить, что поля DTO совпадают с теми, что используют маршруты.
 
-14. Финальная проверка
+22. Финальная проверка
 Перед запуском и тестированием API.
-0/20
+0/28
 Проверить строку подключения Db в appsettings.json.
 Проверить наличие Jwt:Key (длиной не меньше 32 символов для HmacSha256).
+Проверить, что адрес фронтенда в WithOrigins совпадает с реальным (по умолчанию http://localhost:5173).
 Убедиться, что PostgreSQL запущен.
 Убедиться, что установлено расширение pgcrypto (crypt, gen_salt).
-Убедиться, что существуют таблицы: users, workshops, crews, equipment, status_history, to_types, to_schedule, work_orders, materials, work_order_materials.
-Убедиться, что существуют функции calculate_downtime и generate_workshop_report.
+Убедиться, что существуют таблицы: users (с is_blocked), workshops, crews, equipment, status_history, to_types, to_schedule, work_orders, materials, work_order_materials.
+Убедиться, что существует функция calculate_downtime (generate_workshop_report в этом коде больше не нужна).
 Проверить, что number заявки генерируется базой (триггер или default), так как код берёт его через RETURNING.
 Проверить, что названия столбцов совпадают с SQL в коде.
 Проверить, что Dapper получает правильные параметры (имена в SQL и в анонимных объектах совпадают).
 Проверить, что защищённые маршруты без токена возвращают 401.
 Проверить, что /auth/login и /reports/download/{token} работают без токена.
-Проверить, что /users, POST и PUT /to-types доступны только admin (иначе 403).
+Проверить, что управление пользователями, POST и PUT для /to-types, /workshops, /materials, /crews доступны только admin (иначе 403).
 Проверить, что пользователь цеха видит и меняет только данные своего цеха.
-Проверить коды ответов: 200, 201, 400, 401, 403, 404, 409 и 410.
+Проверить коды ответов: 200, 201, 400, 401, 403, 404, 409, 410 и 429.
+Проверить блокировку: заблокированный не входит (403 ACCOUNT_BLOCKED), себя заблокировать нельзя (400).
 Проверить создание, изменение и удаление оборудования (в том числе 409 при связанных заявках).
 Проверить полный жизненный цикл заявки: создана, назначена, в работе, выполнена, закрыта.
+Проверить отмену заявки: запись графика ТО снова становится 'запланировано'.
 Проверить занятость бригады (409 CREW_BUSY) и списание материалов с откатом при нехватке остатка.
 Проверить график ТО и создание заявки из графика.
-Проверить все аналитические запросы с period = day, week, month.
+Проверить dashboard-summary с разными days и поля _prev; аналитику с period = day, week, month.
+Проверить аналитику с фильтрами: несколько цехов в workshop_ids, kind, equipment_id и неверные значения (400).
+Проверить поиск (q короче 2 символов — 400) и уведомления.
+Проверить /reports/data и экспорт для всех типов: orders, downtime, materials, maintenance; неверный type — 400.
 Проверить генерацию PDF и скачивание: до 15 секунд 200, позже 410.
+Проверить SSE: подключение к /events?access_token=..., событие changed после POST/PUT/DELETE и ping каждые 15 секунд.
+Проверить ограничение частоты: больше 300 запросов в минуту с одного IP возвращают 429.
 
 Как по этому чек-листу учиться писать код самостоятельно
 Не пытайся сразу писать весь файл по памяти. Лучше пройти три этапа.
 Этап 1. Научиться собирать блоки
 Смотри на чек-лист и пиши каждый блок отдельно, сверяясь с готовым кодом:
-- Сначала подключения и конфигурацию.
-- Потом JWT и Middleware.
+- Сначала подключения, конфигурацию, CORS и лимиты запросов.
+- Потом JWT и Middleware (ошибки, SSE-рассылка).
 - Затем константы и Helpers.
 - Потом один CRUD-блок, например оборудование.
-- После этого переходи к графику ТО и заявкам.
+- После этого переходи к графику ТО, заявкам и аналитике.
 Цель: научиться воспроизводить структуру, не подглядывая в исходный код.
 Этап 2. Научиться писать без подсказок
 Открой пустой файл и попробуй написать блок по его названию. Включи «Режим тренировки»: тексты пунктов будут размыты, пока на них не нажмёшь.
@@ -412,15 +613,23 @@ record ExportDto(int? WorkshopId, DateOnly? StartDate, DateOnly? EndDate).
 Когда блоки уже знакомы, напиши весь API по порядку, используя только названия разделов:
 1. Конфигурация.
 2. JWT.
-3. Middleware.
-4. Константы.
-5. Helpers.
-6. Auth и Users.
-7. Equipment.
-8. ToTypes.
-9. Schedule.
-10. WorkOrders.
-11. Analytics.
-12. PDF.
-13. DTO и Run.
-14. Финальная проверка.
+3. CORS и лимиты.
+4. Middleware.
+5. Константы.
+6. Helpers.
+7. Новые хелперы и фильтры.
+8. Auth и Users.
+9. Equipment.
+10. ToTypes.
+11. Schedule.
+12. WorkOrders.
+13. Analytics (сводка).
+14. PDF.
+15. SSE.
+16. Справочники.
+17. Управление пользователями.
+18. Поиск и уведомления.
+19. Отмена заявки.
+20. Analytics (фильтры).
+21. DTO и Run.
+22. Финальная проверка.
